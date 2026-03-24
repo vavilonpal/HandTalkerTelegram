@@ -19,18 +19,13 @@ FastAPI usage example:
     # }
 """
 
-import sys
 import os
 from collections import Counter
 
-# Make sure emotions_processor is importable from src/emotional_painting/
-_THIS_DIR   = os.path.dirname(__file__)
-_SRC_DIR    = os.path.abspath(os.path.join(_THIS_DIR, ".."))
-_EMOTIONS_DIR = os.path.join(_SRC_DIR, "emotional_painting")
-if _EMOTIONS_DIR not in sys.path:
-    sys.path.insert(0, _EMOTIONS_DIR)
-
-from emotions_processor import analyze_video  # type: ignore
+try:
+    from emotional_painting.emotions_processor import analyze_video  # type: ignore
+except ImportError:
+    analyze_video = None
 
 
 class EmotionService:
@@ -67,6 +62,14 @@ class EmotionService:
         """
         if not os.path.exists(video_path):
             raise FileNotFoundError(f"Video not found: {video_path}")
+
+        if analyze_video is None:
+            print(f"Warning: emotional_painting module is missing. Defaulting to 'neutral'.")
+            return {
+                "dominant_emotion": "neutral",
+                "emotion_scores":   {},
+                "timeline":         [],
+            }
 
         timeline: list[dict] = analyze_video(video_path, sample_fps=self.sample_fps)
 

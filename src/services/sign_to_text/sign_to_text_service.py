@@ -15,17 +15,10 @@ FastAPI usage example:
 """
 
 import os
-import sys
 
-# Make sure realtime_tester is importable from src/
 _THIS_DIR = os.path.dirname(__file__)
-_SRC_DIR  = os.path.abspath(os.path.join(_THIS_DIR, ".."))
-if _SRC_DIR not in sys.path:
-    sys.path.insert(0, _SRC_DIR)
 
-from realtime_tester import analyze_video, load_model, SEQUENCE_LEN  # type: ignore
-
-
+from services.sign_to_text.realtime_tester import analyze_video, load_model, SEQUENCE_LEN
 class SignToTextService:
     """
     Loads the PyTorch model once on first use (lazy) and reuses it for
@@ -46,9 +39,9 @@ class SignToTextService:
         threshold:    float = 0.45,
         show_window:  bool  = False,
     ):
-        # Default paths relative to src/
-        self.model_path   = model_path   or os.path.join(_SRC_DIR, "wlasl_lstm_final.pt")
-        self.classes_path = classes_path or os.path.join(_SRC_DIR, "label_classes.npy")
+        # Default paths relative to this directory
+        self.model_path   = model_path   or os.path.join(_THIS_DIR, "wlasl_lstm_final.pt")
+        self.classes_path = classes_path or os.path.join(_THIS_DIR, "label_classes.npy")
         self.threshold    = threshold
         self.show_window  = show_window
 

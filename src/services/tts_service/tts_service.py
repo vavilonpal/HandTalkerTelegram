@@ -1,24 +1,24 @@
-"""
-TTSService
-==========
-Wraps Coqui TTS (tts_models/multilingual/multi-dataset/xtts_v2).
-Accepts a text string + optional emotion hint, generates an audio WAV file.
 
-FastAPI usage example:
-    from services.tts_service import TTSService
-
-    svc = TTSService()           # loads TTS model once (~2 GB, first call downloads)
-
-    out_path = svc.synthesize(
-        text="apple bird basketball",
-        output_path="/tmp/speech.wav",
-        emotion="happy",         # optional: adjusts speed
-    )
-    # out_path = "/tmp/speech.wav"
-"""
 
 import os
-from TTS.api import TTS  # pip install TTS
+import torch
+
+
+try:
+    from TTS.tts.configs.xtts_config import XttsConfig
+    from TTS.tts.models.xtts import Xtts, XttsAudioConfig, XttsArgs
+    from TTS.config.shared_configs import BaseDatasetConfig
+    torch.serialization.add_safe_globals([
+        XttsConfig,
+        Xtts,
+        XttsAudioConfig,
+        XttsArgs,
+        BaseDatasetConfig,
+    ])
+except Exception as e:
+    print(f"[TTSService] safe_globals warning: {e}")
+
+from TTS.api import TTS
 
 
 # Speed modifiers per emotion (relative to 1.0 = neutral)

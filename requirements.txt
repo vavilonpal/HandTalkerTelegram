@@ -1,0 +1,9 @@
+aiogram>=3.4.1
+pydantic-settings>=2.2.1
+torch
+torchvision
+torchaudio
+mediapipe
+opencv-python
+numpy<2.0
+TTS

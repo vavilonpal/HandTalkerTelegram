@@ -1,55 +1,24 @@
-"""
-AudioOverlayService
-====================
-Mixes a generated audio track onto the original video using FFmpeg.
-The audio is stretched / trimmed to match the video duration exactly,
-then mixed at a configurable volume over the original audio track.
-
-FastAPI usage example:
-    from services.audio_overlay_service import AudioOverlayService
-
-    svc = AudioOverlayService()
-
-    out_path = svc.overlay(
-        video_path = "/tmp/input.mp4",
-        audio_path = "/tmp/speech.wav",
-        output_path= "/tmp/result.mp4",
-        tts_volume = 1.0,       # 0.0 – 2.0
-        orig_volume= 0.3,       # keep some original audio in the background
-    )
-    # out_path = "/tmp/result.mp4"
-
-Requirements
-------------
-    FFmpeg must be installed and available on PATH:
-        Windows: winget install ffmpeg   or   choco install ffmpeg
-    Python:
-        pip install ffmpeg-python
-"""
 
 import os
-import subprocess
-import shutil
-import tempfile
+from moviepy.editor import VideoFileClip, AudioFileClip, CompositeAudioClip
+from moviepy.audio.AudioClip import AudioClip
+from pydub import AudioSegment
+import numpy as np
+from utils.file_utils import safe_remove
 
 
-def _require_ffmpeg():
-    if shutil.which("ffmpeg") is None:
-        raise EnvironmentError(
-            "FFmpeg not found on PATH. "
-            "Install it with: winget install ffmpeg  (or choco install ffmpeg)"
-        )
+def _volume_to_db(multiplier: float) -> float:
+    """Convert a linear volume multiplier to dB gain for pydub."""
+    if multiplier <= 0:
+        return -120.0  # effectively mute
+    return 20 * np.log10(multiplier)
 
 
 class AudioOverlayService:
     """
-    Overlays TTS-generated audio onto a video using FFmpeg subprocess calls.
-    No Python-level audio processing — delegates everything to FFmpeg for
-    maximum format compatibility and speed.
+    Overlays TTS-generated audio onto a video using moviepy and pydub.
+    All audio processing is done at the Python level — no subprocess calls.
     """
-
-    def __init__(self):
-        _require_ffmpeg()
 
     # ------------------------------------------------------------------
     def overlay(
@@ -87,46 +56,47 @@ class AudioOverlayService:
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
-        # ── Get video duration ──────────────────────────────────────────
-        duration = self._get_duration(video_path)
+        video = VideoFileClip(video_path)
+        duration = video.duration
 
-        # ── Build FFmpeg filter graph ───────────────────────────────────
-        # We use amix to blend:
-        #   [0:a] = original audio scaled by orig_volume
-        #   [1:a] = TTS audio looped to fill video, scaled by tts_volume
-        # The result is trimmed to video duration.
-        filter_complex = (
-            f"[0:a]volume={orig_volume}[orig];"
-            f"[1:a]aloop=loop=-1:size=2e+09,atrim=duration={duration},"
-            f"volume={tts_volume}[tts];"
-            f"[orig][tts]amix=inputs=2:duration=first:normalize=0[aout]"
+        # ── Prepare TTS audio clip ──────────────────────────────────────
+        tts_clip, tts_tmp_path = self._prepare_audio_clip(
+            audio_path=audio_path,
+            duration=duration,
+            volume=tts_volume,
         )
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,           # input 0: video (+ original audio)
-            "-i", audio_path,           # input 1: TTS wav
-            "-filter_complex", filter_complex,
-            "-map", "0:v",              # video stream from input 0
-            "-map", "[aout]",           # mixed audio
-            "-c:v", "copy",             # no re-encoding of video
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
+        # ── Prepare original audio clip ─────────────────────────────────
+        audio_clips = [tts_clip]
+
+        if orig_volume > 0.0 and video.audio is not None:
+            orig_clip = video.audio.volumex(orig_volume)
+            audio_clips.append(orig_clip)
+
+        # ── Mix both tracks ─────────────────────────────────────────────
+        mixed_audio = CompositeAudioClip(audio_clips)
+        mixed_audio = mixed_audio.set_duration(duration)
+
+        # ── Write output ────────────────────────────────────────────────
+        result_video = video.set_audio(mixed_audio)
+        result_video.write_videofile(
             output_path,
-        ]
-
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            codec="libx264",
+            audio_codec="aac",
+            audio_bitrate="192k",
+            logger=None,        # suppress verbose moviepy output
         )
 
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg failed (exit {result.returncode}):\n{result.stderr[-2000:]}"
-            )
+        # ── CLOSE EVERYTHING before trying to delete files ──────────────
+        mixed_audio.close()
+        for c in audio_clips:
+            c.close()
+        video.close()
+        result_video.close()
+
+        # ── Now safe to remove the temp WAV if we created one ───────────
+        if tts_tmp_path:
+            safe_remove(tts_tmp_path)
 
         return os.path.abspath(output_path)
 
@@ -139,8 +109,7 @@ class AudioOverlayService:
     ) -> str:
         """
         Completely replace the video's audio track with the TTS audio.
-        Simpler than overlay() — no mixing, just a stream copy of video
-        plus the new audio track.
+        Simpler than overlay() — no mixing, just sets a new audio track.
 
         Parameters
         ----------
@@ -158,45 +127,86 @@ class AudioOverlayService:
 
         os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
 
-        duration = self._get_duration(video_path)
+        video = VideoFileClip(video_path)
+        duration = video.duration
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", video_path,
-            "-i", audio_path,
-            # Loop TTS if shorter than video; trim to video duration
-            "-filter_complex",
-            f"[1:a]aloop=loop=-1:size=2e+09,atrim=duration={duration}[aout]",
-            "-map", "0:v",
-            "-map", "[aout]",
-            "-c:v", "copy",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            "-shortest",
+        # ── Prepare TTS audio (loop / trim to video duration) ───────────
+        tts_clip, tts_tmp_path = self._prepare_audio_clip(
+            audio_path=audio_path,
+            duration=duration,
+            volume=1.0,
+        )
+
+        result_video = video.set_audio(tts_clip)
+        result_video.write_videofile(
             output_path,
-        ]
+            codec="libx264",
+            audio_codec="aac",
+            audio_bitrate="192k",
+            logger=None,
+        )
 
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if result.returncode != 0:
-            raise RuntimeError(
-                f"FFmpeg failed (exit {result.returncode}):\n{result.stderr[-2000:]}"
-            )
+        # ── Close all handles ──────────────────────────────────────────
+        video.close()
+        tts_clip.close()
+        result_video.close()
+
+        # ── Clean up temp WAV ──────────────────────────────────────────
+        if tts_tmp_path:
+            safe_remove(tts_tmp_path)
 
         return os.path.abspath(output_path)
 
     # ------------------------------------------------------------------
-    @staticmethod
-    def _get_duration(video_path: str) -> float:
-        """Return video duration in seconds using ffprobe."""
-        cmd = [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            video_path,
-        ]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        try:
-            return float(result.stdout.strip())
-        except ValueError:
-            return 60.0  # fallback
+    def _prepare_audio_clip(
+        self,
+        audio_path: str,
+        duration: float,
+        volume: float = 1.0,
+    ) -> tuple[AudioFileClip, str]:
+        """
+        Load an audio file, loop it if shorter than `duration`,
+        trim it to exactly `duration` seconds, and apply volume scaling.
+
+        Uses pydub for loop/trim so we stay in pure Python,
+        then hands the result to moviepy as an AudioFileClip.
+
+        Parameters
+        ----------
+        audio_path : Path to the source WAV/MP3 file.
+        duration   : Target duration in seconds.
+        volume     : Linear volume multiplier (1.0 = unchanged).
+
+        Returns
+        -------
+        tuple[moviepy.AudioFileClip, str] – (clip, temp_path_for_cleanup)
+        """
+        import tempfile
+
+        segment = AudioSegment.from_file(audio_path)
+        target_ms = int(duration * 1000)
+        audio_ms = len(segment)
+
+        # ── Use silence instead of looping ──────────────────────────────
+        # We create a silent segment of the target duration and overlay the speech
+        # This ensures it plays only once.
+        silence = AudioSegment.silent(duration=target_ms)
+        segment = silence.overlay(segment)
+        
+        # Trim to exact duration just in case
+        segment = segment[:target_ms]
+
+        # ── Apply volume ────────────────────────────────────────────────
+        if volume != 1.0:
+            db_change = _volume_to_db(volume)
+            segment = segment + db_change  # pydub uses += dB
+
+        # ── Export to a temp WAV so moviepy can read it ─────────────────
+        tmp = tempfile.NamedTemporaryFile(suffix=".wav", delete=False)
+        tmp_path = tmp.name
+        tmp.close()
+        segment.export(tmp_path, format="wav")
+
+        clip = AudioFileClip(tmp_path)
+
+        return clip, tmp_path
